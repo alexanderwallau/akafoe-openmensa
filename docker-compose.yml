@@ -1,0 +1,7 @@
+services:
+  akafoe-openmensa:
+    image: alexanderwallau/akafoe-openmensa:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    command: ["-listen=0.0.0.0", "-port=8080"]
