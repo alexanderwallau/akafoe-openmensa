@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"flag"
 	"fmt"
+	"html/template"
 	"log"
 	"net/http"
 	"sort"
@@ -15,37 +16,6 @@ import (
 )
 
 const cacheTTL = 365 * 24 * time.Hour
-
-type cacheEntry struct {
-	data    []byte
-	expires time.Time
-}
-type cache struct {
-	mu    sync.RWMutex
-	items map[string]cacheEntry
-}
-
-func newCache() *cache { return &cache{items: make(map[string]cacheEntry)} }
-func (c *cache) get(key string) ([]byte, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	e, ok := c.items[key]
-	return e.data, ok && time.Now().Before(e.expires)
-}
-func (c *cache) set(key string, data []byte) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.items[key] = cacheEntry{data, time.Now().Add(cacheTTL)}
-}
-func (c *cache) evictExpired() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for k, e := range c.items {
-		if time.Now().After(e.expires) {
-			delete(c.items, k)
-		}
-	}
-}
 
 type xmlDay struct {
 	XMLName    xml.Name      `xml:"day"`
@@ -134,7 +104,7 @@ func (s *server) getOrFetch(canteen, date string) ([]byte, error) {
 	}
 	data, err := buildXML(canteen, date, cats)
 	if err == nil {
-		s.cache.set(key, data)
+		s.cache.set(key, data, cacheTTL)
 	}
 	return data, err
 }
@@ -147,7 +117,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	switch {
 	case len(parts) == 1 && parts[0] == "":
-		s.handleList(w)
+		s.handleList(w, r)
 	case len(parts) == 2 && parts[0] == "canteens" && parts[1] == "index.json":
 		s.handleIndex(w, r)
 	case len(parts) == 1:
@@ -158,15 +128,112 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	}
 }
-func (s *server) handleList(w http.ResponseWriter) {
-	names := make([]string, 0, len(canteenInfoMap))
+
+var homeTmpl = template.Must(template.New("home").Funcs(template.FuncMap{
+	"price": func(cents int) string {
+		if cents == 0 {
+			return "–"
+		}
+		return fmt.Sprintf("%.2f €", float64(cents)/100)
+	},
+	"notes": func(m *Meal) string {
+		return strings.Join(append(append([]string{}, m.Allergens...), m.Additives...), ", ")
+	},
+}).Parse(`<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AKAFOE Mensen – {{.Date}}</title>
+<style>
+*{box-sizing:border-box}
+body{font-family:system-ui,sans-serif;margin:0;padding:1rem 2rem;background:#f5f5f5;color:#222}
+h1{margin-bottom:.25rem}
+p.date{color:#555;margin-top:0}
+section{background:#fff;border-radius:6px;padding:1rem 1.25rem;margin-bottom:1.5rem;box-shadow:0 1px 3px rgba(0,0,0,.1)}
+h2{margin:.0 0 .75rem;font-size:1.1rem}
+table{border-collapse:collapse;width:100%;font-size:.9rem}
+th{text-align:left;padding:.35rem .5rem;border-bottom:2px solid #ddd;white-space:nowrap}
+td{padding:.3rem .5rem;border-bottom:1px solid #eee;vertical-align:top}
+td.price{text-align:right;white-space:nowrap}
+.notes{color:#666;font-size:.8rem}
+.empty{color:#999;font-style:italic}
+</style>
+</head>
+<body>
+<h1>AKAFOE Mensen</h1>
+<p class="date">{{.Date}}</p>
+{{range .Canteens}}
+<section>
+  <h2>{{.DisplayName}} <a href="/{{.Slug}}/{{$.Date}}" style="font-size:.8rem;font-weight:normal;color:#888">XML</a></h2>
+  {{if .Cats}}
+  <table>
+    <thead><tr><th>Kategorie</th><th>Gericht</th><th>Hinweise</th><th>Stud.</th><th>Bed.</th><th>Gast</th></tr></thead>
+    <tbody>
+    {{range .Cats}}{{$cat := .Title}}{{range .Meals}}<tr>
+      <td>{{$cat}}</td>
+      <td>{{.Title}}</td>
+      <td class="notes">{{notes .}}</td>
+      <td class="price">{{price .StudentPrice}}</td>
+      <td class="price">{{price .StaffPrice}}</td>
+      <td class="price">{{price .GuestPrice}}</td>
+    </tr>{{end}}{{end}}
+    </tbody>
+  </table>
+  {{else}}<p class="empty">Keine Angebote / geschlossen</p>{{end}}
+</section>
+{{end}}
+</body></html>`))
+
+type canteenPage struct {
+	DisplayName string
+	Slug        string
+	Cats        []*Category
+}
+
+type homePage struct {
+	Date     string
+	Canteens []canteenPage
+}
+
+func (s *server) handleList(w http.ResponseWriter, _ *http.Request) {
+	today := time.Now().Format("2006-01-02")
+	slugs := make([]string, 0, len(canteenInfoMap))
 	for slug := range canteenInfoMap {
-		names = append(names, slug)
+		slugs = append(slugs, slug)
 	}
-	sort.Strings(names)
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	for _, slug := range names {
-		fmt.Fprintf(w, "%s\n", slug)
+	sort.Strings(slugs)
+
+	type result struct {
+		slug string
+		cats []*Category
+	}
+	results := make([]result, len(slugs))
+	var wg sync.WaitGroup
+	for i, slug := range slugs {
+		wg.Add(1)
+		go func(i int, slug string) {
+			defer wg.Done()
+			cats, err := FetchMenu(slug, today)
+			if err != nil {
+				log.Printf("homepage fetch %s: %v", slug, err)
+			}
+			results[i] = result{slug: slug, cats: cats}
+		}(i, slug)
+	}
+	wg.Wait()
+
+	page := homePage{Date: today, Canteens: make([]canteenPage, 0, len(results))}
+	for _, result := range results {
+		page.Canteens = append(page.Canteens, canteenPage{
+			DisplayName: canteenInfoMap[result.slug].Name,
+			Slug:        result.slug,
+			Cats:        result.cats,
+		})
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := homeTmpl.Execute(w, page); err != nil {
+		log.Printf("homepage template: %v", err)
 	}
 }
 func (s *server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -239,9 +306,19 @@ func main() {
 	port := flag.Int("port", 8080, "TCP port")
 	listen := flag.String("listen", "127.0.0.1", "listen address")
 	base := flag.String("base-url", "", "public base URL")
+	cacheDir := flag.String("cache-dir", "", "directory for persistent cached menu responses; disabled when empty")
 	refresh := flag.String("refresh", "07:00,11:00,14:00,17:00", "comma-separated refresh times")
 	flag.Parse()
-	srv := &server{cache: newCache(), baseURL: strings.TrimRight(*base, "/")}
+	menuCache, err := newCache(*cacheDir)
+	if err != nil {
+		log.Fatalf("initialize cache: %v", err)
+	}
+	if *cacheDir == "" {
+		log.Printf("persistent cache disabled; use --cache-dir to retain responses across restarts")
+	} else {
+		log.Printf("persistent cache: %s", *cacheDir)
+	}
+	srv := &server{cache: menuCache, baseURL: strings.TrimRight(*base, "/")}
 	if times := parseRefreshTimes(*refresh); len(times) > 0 {
 		go srv.runScheduler(times)
 	}

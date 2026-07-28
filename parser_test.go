@@ -30,4 +30,21 @@ func TestWeekKind(t *testing.T) {
 	}
 }
 
+func TestCachePersistsAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	first, err := newCache(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.set("ruhr-university:2026-07-28", []byte("menu"), time.Hour)
+
+	second, err := newCache(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := second.get("ruhr-university:2026-07-28"); !ok || string(got) != "menu" {
+		t.Fatalf("restored cache entry = %q, %t; want menu, true", got, ok)
+	}
+}
+
 func timeNowForTest() time.Time { return time.Now() }
